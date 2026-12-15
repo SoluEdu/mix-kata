@@ -1,4 +1,4 @@
-name: Build Flutter HTML5
+name: Build Flutter App
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-web:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
@@ -137,9 +137,104 @@ jobs:
           path: ${{ env.OUTPUT_DIR }}/html5.zip
           if-no-files-found: error
 
-      - name: Publish HTML5 release asset
-        if: startsWith(github.ref, 'refs/tags/')
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: '.'
+    steps:
+      - name: Set output directory
+        working-directory: ${{ github.workspace }}
+        run: echo "OUTPUT_DIR=$RUNNER_TEMP/flutter-android-build" >> "$GITHUB_ENV"
+
+      - name: Checkout project
+        uses: actions/checkout@v6
+        with:
+          lfs: true
+
+      - name: Validate Android project
+        run: |
+          set -euo pipefail
+          test -f pubspec.yaml || { echo '::error::pubspec.yaml not found in project_path.'; exit 1; }
+          test -d android || { echo '::error::Android platform is missing. Run flutter create --platforms=android . in the app repository.'; exit 1; }
+          mkdir -p "$OUTPUT_DIR"
+
+      - name: Resolve Flutter version
+        id: flutter-version
+        env:
+          FLUTTER_VERSION_OVERRIDE: '3.41.4'
+        run: |
+          set -euo pipefail
+          VERSION="$FLUTTER_VERSION_OVERRIDE"
+          SOURCE='workflow input'
+          if [[ -z "$VERSION" ]]; then
+            VERSION=$(yq -r '.environment.flutter // ""' pubspec.yaml)
+            SOURCE='pubspec.yaml environment.flutter'
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::Set environment.flutter in pubspec.yaml to an exact stable Flutter version (for example, "3.24.5"). Dart environment.sdk, version ranges, and channel names cannot select an exact Flutter SDK.'
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Using Flutter $VERSION from $SOURCE"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ steps.flutter-version.outputs.version }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Android APK
+        run: |
+          set -euo pipefail
+          flutter build apk --release
+          test -f build/app/outputs/flutter-apk/app-release.apk
+          cp build/app/outputs/flutter-apk/app-release.apk "$OUTPUT_DIR/app-release.apk"
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: flutter-apk
+          path: ${{ env.OUTPUT_DIR }}/app-release.apk
+          if-no-files-found: error
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs:
+      - build-web
+      - build-android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download HTML5 artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: flutter-html5
+          path: release
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: flutter-apk
+          path: release
+
+      - name: Publish release assets
         uses: softprops/action-gh-release@v3
         with:
-          files: ${{ env.OUTPUT_DIR }}/html5.zip
+          tag_name: ${{ github.ref_name }}
+          files: |
+            release/html5.zip
+            release/app-release.apk
           fail_on_unmatched_files: true
