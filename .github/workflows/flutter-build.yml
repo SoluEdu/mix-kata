@@ -1,0 +1,145 @@
+name: Build Flutter HTML5
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: '.'
+    steps:
+      - name: Set output directory
+        working-directory: ${{ github.workspace }}
+        run: echo "OUTPUT_DIR=$RUNNER_TEMP/flutter-web-build" >> "$GITHUB_ENV"
+
+      - name: Checkout project
+        uses: actions/checkout@v6
+        with:
+          lfs: true
+
+      - name: Validate web project
+        run: |
+          set -euo pipefail
+          test -f pubspec.yaml || { echo '::error::pubspec.yaml not found in project_path.'; exit 1; }
+          test -d web || { echo '::error::Web platform is missing. Run flutter create --platforms=web . in the app repository.'; exit 1; }
+          mkdir -p "$OUTPUT_DIR"
+
+      - name: Resolve Flutter version
+        id: flutter-version
+        env:
+          FLUTTER_VERSION_OVERRIDE: '3.41.4'
+        run: |
+          set -euo pipefail
+          VERSION="$FLUTTER_VERSION_OVERRIDE"
+          SOURCE='workflow input'
+          if [[ -z "$VERSION" ]]; then
+            VERSION=$(yq -r '.environment.flutter // ""' pubspec.yaml)
+            SOURCE='pubspec.yaml environment.flutter'
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::Set environment.flutter in pubspec.yaml to an exact stable Flutter version (for example, "3.24.5"). Dart environment.sdk, version ranges, and channel names cannot select an exact Flutter SDK.'
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Using Flutter $VERSION from $SOURCE"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ steps.flutter-version.outputs.version }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build HTML5
+        env:
+          WEB_BASE_HREF: './'
+        run: |
+          set -euo pipefail
+          echo "WEB BASE HREF: $WEB_BASE_HREF"
+          if [[ "$WEB_BASE_HREF" == "./" ]]; then
+            # Flutter CLI requires --base-href to start and end with "/".
+            # Build with default base-href, then patch the output for dynamic relative hosting.
+            flutter build web --release
+            python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          web_dir = pathlib.Path("build/web")
+          index_path = web_dir / "index.html"
+          index_html = index_path.read_text(encoding="utf-8")
+
+          base_tag_re = re.compile(r"<base\b[^>]*>", re.IGNORECASE)
+          if base_tag_re.search(index_html):
+              index_html = base_tag_re.sub('<base href="./">', index_html, count=1)
+          else:
+              head_re = re.compile(r"(<head\b[^>]*>)", re.IGNORECASE)
+              if not head_re.search(index_html):
+                  sys.exit("::error::Could not find <base> or <head> tag in build/web/index.html")
+              index_html = head_re.sub(r'\1\n  <base href="./">', index_html, count=1)
+
+          if '<base href="./">' not in index_html:
+              sys.exit("::error::Failed to set <base href=\"./\"> in build/web/index.html")
+
+          index_path.write_text(index_html, encoding="utf-8")
+
+          bootstrap_path = web_dir / "flutter_bootstrap.js"
+          if bootstrap_path.exists():
+              bootstrap_js = bootstrap_path.read_text(encoding="utf-8")
+              marker = "_flutter.loader.load("
+              idx = bootstrap_js.rfind(marker)
+              if idx == -1:
+                  sys.exit("::error::Could not find _flutter.loader.load( in build/web/flutter_bootstrap.js")
+
+              patch = (
+                  "(function() {\n"
+                  "  var scriptSrc = document.currentScript && document.currentScript.src;\n"
+                  "  var baseUrl = new URL('./', scriptSrc || document.baseURI).href;\n"
+                  "  var origLoad = _flutter.loader.load.bind(_flutter.loader);\n"
+                  "  _flutter.loader.load = function(options) {\n"
+                  "    var opts = Object.assign({}, options);\n"
+                  "    delete opts.serviceWorkerSettings;\n"
+                  "    opts.config = Object.assign({\n"
+                  "      entrypointBaseUrl: baseUrl,\n"
+                  "      assetBase: baseUrl\n"
+                  "    }, opts.config);\n"
+                  "    return origLoad(opts);\n"
+                  "  };\n"
+                  "})();\n"
+              )
+              bootstrap_js = bootstrap_js[:idx] + patch + bootstrap_js[idx:]
+              bootstrap_path.write_text(bootstrap_js, encoding="utf-8")
+          PY
+          else
+            flutter build web --release --base-href="$WEB_BASE_HREF"
+          fi
+          test -f build/web/index.html
+          cd build/web
+          zip -r "$OUTPUT_DIR/html5.zip" .
+
+      - name: Upload HTML5
+        uses: actions/upload-artifact@v7
+        with:
+          name: flutter-html5
+          path: ${{ env.OUTPUT_DIR }}/html5.zip
+          if-no-files-found: error
+
+      - name: Publish HTML5 release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: ${{ env.OUTPUT_DIR }}/html5.zip
+          fail_on_unmatched_files: true
